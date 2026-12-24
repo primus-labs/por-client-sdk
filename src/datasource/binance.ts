@@ -81,7 +81,7 @@ export class Binance extends BaseExchange<BinanceAccount, BinanceKind> {
 
     const signParams = { recvWindow: this.recvWindow };
     const origRequests: any[] = [];
-    for (const acc of this.usdSFuturesAccounts) {
+    for (const acc of this.coinFuturesAccounts) {
       const exchange = new ccxt.binance({ apiKey: acc.apiKey, secret: acc.apiSecret });
       origRequests.push(exchange.sign("balance", "dapiPrivate", "GET", { ...signParams }));
     }
