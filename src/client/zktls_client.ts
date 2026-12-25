@@ -142,6 +142,37 @@ export class ZkTLSClient {
 
 
   /**
+   * Resolve the configured signer private key.
+   *
+   * The example config ships `signer.privateKey` as "<PRIVATE_KEY>", and the
+   * signer is only required for PLAN_SELF_PAID. Treat that placeholder (and
+   * empty/whitespace values) as unset so a subscription user who copies the
+   * example config is not crashed later. Any other value must be a key
+   * ethers accepts; otherwise fail fast with 71008 before any paid task is
+   * submitted, instead of crashing in _doZkTLS with a generic 71099 after
+   * batch submission has already orphaned paid tasks.
+   */
+  private _resolvePrivateKey(): string | undefined {
+    const raw = this.config.blockchain.signer?.privateKey;
+    if (raw === undefined || raw === null) {
+      return undefined;
+    }
+    if (typeof raw !== "string") {
+      throw new ClientError("71008", "Invalid private key at `app.blockchain.signer.privateKey`");
+    }
+    const privateKey = raw.trim();
+    if (privateKey === "" || privateKey === "<PRIVATE_KEY>") {
+      return undefined;
+    }
+    try {
+      new ethers.Wallet(privateKey);
+    } catch {
+      throw new ClientError("71008", "Invalid private key at `app.blockchain.signer.privateKey`");
+    }
+    return privateKey;
+  }
+
+  /**
    * Get SubscriptionType
    */
   private async _getSubscriptionTypeWithRetry(
@@ -165,13 +196,14 @@ export class ZkTLSClient {
         if (disableOffchain === true) {
           throw new ClientError("71009", "Disabled offchain.");
         }
-        this.planType = 'SUBSCRIPTION';
-        if (subscriptionType === "PLAN_SELF_PAID") {
-          this.planType = 'SELF';
-          if (!this.config.blockchain.signer?.privateKey) {
-            throw new ClientError("71008", "Please set your private key at `app.blockchain.signer.privateKey`");
-          }
+        // Validate the signer key before caching the plan type: throwing
+        // 71008 after setting planType would make the next call skip this
+        // check entirely and crash later with a generic error.
+        const privateKey = this._resolvePrivateKey();
+        if (subscriptionType === "PLAN_SELF_PAID" && !privateKey) {
+          throw new ClientError("71008", "Please set your private key at `app.blockchain.signer.privateKey`");
         }
+        this.planType = subscriptionType === "PLAN_SELF_PAID" ? 'SELF' : 'SUBSCRIPTION';
 
         console.log(`✅ getSubscriptionType done (${Date.now() - start}ms):`, this.planType);
 
@@ -351,7 +383,7 @@ export class ZkTLSClient {
       }
 
       const provider = new ethers.providers.JsonRpcProvider(rpcUrl);
-      const privateKey = this.config.blockchain.signer?.privateKey;
+      const privateKey = this._resolvePrivateKey();
       const wallet = privateKey ? new ethers.Wallet(privateKey, provider) : provider;
       const { chainId } = await provider.getNetwork();
 
