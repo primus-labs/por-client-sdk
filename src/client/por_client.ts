@@ -72,7 +72,16 @@ export class PoRClient {
         const userToken = this.config.identity.userToken;
         const projectId = this.config.identity.projectId;
         const title = err.message;
-        const content = JSON.stringify(err);
+        // A partial-failure error (71015) carries the completed attestations
+        // on err.data so the caller can recover them. Their private_data is
+        // the exchange's raw balance response and must not end up in alert
+        // logs, so strip it from what is reported.
+        let alertErr = err;
+        if (err.data && typeof err.data === "object" && "attestations" in err.data) {
+          const { attestations: _attestations, ...alertData } = err.data;
+          alertErr = { ...err, data: alertData };
+        }
+        const content = JSON.stringify(alertErr);
         await client.alertTrigger(bizId, projectId, userToken, title, content);
       } catch (err: any) {
         console.log("alertTrigger err:", err?.message, JSON.stringify(err));
