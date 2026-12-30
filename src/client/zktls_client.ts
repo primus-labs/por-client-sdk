@@ -14,6 +14,7 @@ export class ZkTLSClient {
   private readonly config: Required<AppConfig>;
   private primusNetwork: PrimusNetwork;
   private planType: PLAN_TYPE;
+  private networkInitialized = false;
 
   constructor(config: AppConfig) {
     this.config = { ...config };
@@ -165,13 +166,11 @@ export class ZkTLSClient {
         if (disableOffchain === true) {
           throw new ClientError("71009", "Disabled offchain.");
         }
-        this.planType = 'SUBSCRIPTION';
-        if (subscriptionType === "PLAN_SELF_PAID") {
-          this.planType = 'SELF';
-          if (!this.config.blockchain.signer?.privateKey) {
-            throw new ClientError("71008", "Please set your private key at `app.blockchain.signer.privateKey`");
-          }
+        const selfPaid = subscriptionType === "PLAN_SELF_PAID";
+        if (selfPaid && !this.config.blockchain.signer?.privateKey) {
+          throw new ClientError("71008", "Please set your private key at `app.blockchain.signer.privateKey`");
         }
+        this.planType = selfPaid ? 'SELF' : 'SUBSCRIPTION';
 
         console.log(`✅ getSubscriptionType done (${Date.now() - start}ms):`, this.planType);
 
@@ -325,6 +324,30 @@ export class ZkTLSClient {
   }
 
 
+  private async _connectNetwork(opts: Options): Promise<string | undefined> {
+    let rpcUrl = this.config.blockchain.rpcUrl;
+    if (!rpcUrl) {
+      // TODO: using mapping
+      const network = this.config.blockchain.network;
+      if (network === "base") { rpcUrl = "https://mainnet.base.org"; }
+      else if (network === "base-sepolia") { rpcUrl = "https://sepolia.base.org"; }
+      else if (network === "bsc-mainnet") { rpcUrl = "https://bsc-dataseed.bnbchain.org"; }
+      else if (network === "bsc-testnet") { rpcUrl = "https://bsc-testnet-dataseed.bnbchain.org"; }
+    }
+    if (!rpcUrl) {
+      throw new ClientError("71010", "RPC url is empty.");
+    }
+
+    const provider = new ethers.providers.JsonRpcProvider(rpcUrl);
+    const privateKey = this.config.blockchain.signer?.privateKey;
+    const wallet = privateKey ? new ethers.Wallet(privateKey, provider) : provider;
+    const { chainId } = await provider.getNetwork();
+
+    await this._initializePrimusNetwork(opts, wallet, chainId);
+    this.networkInitialized = true;
+    return privateKey ? (wallet as ethers.Wallet).address : undefined;
+  }
+
   /**
    * Main entry: perform zkTLS attestation and task flow
    */
@@ -337,32 +360,14 @@ export class ZkTLSClient {
 
     const opts = getDefaultOptions(options);
     try {
-      let rpcUrl = this.config.blockchain.rpcUrl;
-      if (!rpcUrl) {
-        // TODO: using mapping
-        const network = this.config.blockchain.network;
-        if (network === "base") { rpcUrl = "https://mainnet.base.org"; }
-        else if (network === "base-sepolia") { rpcUrl = "https://sepolia.base.org"; }
-        else if (network === "bsc-mainnet") { rpcUrl = "https://bsc-dataseed.bnbchain.org"; }
-        else if (network === "bsc-testnet") { rpcUrl = "https://bsc-testnet-dataseed.bnbchain.org"; }
-      }
-      if (!rpcUrl) {
-        throw new ClientError("71010", "RPC url is empty.");
-      }
-
-      const provider = new ethers.providers.JsonRpcProvider(rpcUrl);
-      const privateKey = this.config.blockchain.signer?.privateKey;
-      const wallet = privateKey ? new ethers.Wallet(privateKey, provider) : provider;
-      const { chainId } = await provider.getNetwork();
-
-      await this._initializePrimusNetwork(opts, wallet, chainId);
+      const signerAddress = await this._connectNetwork(opts);
 
       const attestParams = {
         ...(submitZkTLSTaskResult?.attestParams ?? {}),
         address: submitZkTLSTaskResult?.attestParams?.address ?? "",
       };
-      if (attestParams.address === "" && privateKey) {
-        attestParams.address = (wallet as ethers.Wallet).address;
+      if (attestParams.address === "" && signerAddress) {
+        attestParams.address = signerAddress;
       }
 
       const submitResult =
@@ -437,10 +442,14 @@ export class ZkTLSClient {
     if (this.planType != "SELF") return true;
 
     try {
+      // A startup withdrawal can precede the first attestation.
+      if (!this.networkInitialized) {
+        await this._connectNetwork(getDefaultOptions({}));
+      }
       await this.primusNetwork.withdrawBalance(TokenSymbol.ETH, limit);
       return true;
     } catch (err: any) {
-      console.log("tryWithdrawBalance failed:", err?.message, JSON.stringify(err));
+      console.warn("tryWithdrawBalance failed", err?.code ?? "unknown");
     }
     return false;
   }
