@@ -1,6 +1,7 @@
 import { saveToFile, makeErrData } from "../utils.js";
 import { Options, getDefaultOptions, RequestParamsInput } from "../types.js";
 import { ZkTLSClient } from "./zktls_client.js";
+import { WITHDRAWAL_PENDING } from "./self_paid.js";
 import { ProverClient } from "./prover_client.js";
 import { AppConfig } from "../config_schema.js";
 import { ClientError } from "../error.js";
@@ -63,7 +64,8 @@ export class PoRClient {
         err = new ClientError("70099", `PoR failed`, makeErrData(err));
       }
 
-      const NO_REPORT_CODES = ["71008", "71009"];
+      // A pending withdrawal can span many scheduler ticks. Avoid repeated alerts.
+      const NO_REPORT_CODES = ["71008", "71009", WITHDRAWAL_PENDING];
       if (NO_REPORT_CODES.includes(err.code)) throw err;
 
       try {
