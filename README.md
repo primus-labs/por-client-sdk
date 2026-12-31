@@ -101,6 +101,21 @@ Blockchain connection and signer configuration.
 | ---------- | ------ | ------------------------------------------- | ------------------ |
 | privateKey | string | Private key to sign blockchain transactions | `"0xabcdef123..."` |
 
+##### Pending self-paid withdrawals
+
+After plan lookup and network initialization, `tryWithdrawBalance()` waits up to
+120 seconds for the withdrawal call. A timeout returns `false` and logs a warning.
+The transaction may still confirm. The SDK does not cancel or resubmit it.
+
+While that call is unresolved, clients sharing this SDK module skip another
+withdrawal for the same chain and signer. Self-paid task submission for that
+pair returns error `71015` without retries or repeated alerts. A withdrawal also
+returns `false` during an active task submission. Other signers and chains can
+continue. The guard clears when the underlying call resolves or rejects.
+
+This coordination is in memory. Check the transaction status before retrying
+after an RPC failure or restart, and coordinate separate processes externally.
+
 ---
 
 ### Datasource Accounts

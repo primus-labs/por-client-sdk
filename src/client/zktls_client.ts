@@ -7,6 +7,7 @@ import { ClientError } from "../error.js";
 import { DataServiceClient } from "./data_service_client.js";
 import { v4 as uuidv4 } from 'uuid';
 import { AppConfig } from "../config_schema.js";
+import { submitSelfPaid, tryWithdrawSelfPaid, WITHDRAWAL_PENDING } from "./self_paid.js";
 
 
 type PLAN_TYPE = 'SELF' | 'SUBSCRIPTION' | 'UNKNOWN';
@@ -15,6 +16,7 @@ export class ZkTLSClient {
   private primusNetwork: PrimusNetwork;
   private planType: PLAN_TYPE;
   private networkInitialized = false;
+  private signerId?: string;
 
   constructor(config: AppConfig) {
     this.config = { ...config };
@@ -55,6 +57,7 @@ export class ZkTLSClient {
         opts.projectName,
         { algorithmVersion: opts.algorithmVersion }
       );
+      this.signerId = wallet ? `${chainId}:${wallet.address}` : undefined;
       this.networkInitialized = true;
       console.log("✅ PrimusNetwork initialized:", result);
       return wallet?.address;
@@ -80,7 +83,8 @@ export class ZkTLSClient {
       try {
         let result;
         if (this.planType === 'SELF') {
-          result = await this.primusNetwork.submitTask(attestParams);
+          if (!this.signerId) throw new ClientError("71008", "Self-paid tasks require a signer.");
+          result = await submitSelfPaid(this.signerId, () => this.primusNetwork.submitTask(attestParams));
         } else if (this.planType === 'SUBSCRIPTION') {
           const client = new DataServiceClient(this.config.services.data.url);
           const bizId = uuidv4();
@@ -93,7 +97,7 @@ export class ZkTLSClient {
         console.log(`✅ submitTask done (${Date.now() - start}ms):`, result);
         return result;
       } catch (err: any) {
-        const NO_RETRY_CODES = ["72001", "71008", "71009"]; // from data service client
+        const NO_RETRY_CODES = ["72001", "71008", "71009", WITHDRAWAL_PENDING];
         if (err instanceof ClientError && NO_RETRY_CODES.includes(err.code)) throw err;
 
         attempt++;
@@ -444,8 +448,10 @@ export class ZkTLSClient {
       if (!this.networkInitialized) {
         await this._initializePrimusNetwork(getDefaultOptions({}));
       }
-      await this.primusNetwork.withdrawBalance(TokenSymbol.ETH, limit);
-      return true;
+      if (!this.signerId) return false;
+      return tryWithdrawSelfPaid(this.signerId, () =>
+        this.primusNetwork.withdrawBalance(TokenSymbol.ETH, limit)
+      );
     } catch (err: any) {
       console.log("tryWithdrawBalance failed:", err?.message, JSON.stringify(err));
     }
