@@ -14,6 +14,7 @@ export class ZkTLSClient {
   private readonly config: Required<AppConfig>;
   private primusNetwork: PrimusNetwork;
   private planType: PLAN_TYPE;
+  private networkInitialized = false;
 
   constructor(config: AppConfig) {
     this.config = { ...config };
@@ -25,17 +26,38 @@ export class ZkTLSClient {
   /**
    * Initialize PrimusNetwork SDK
    */
-  private async _initializePrimusNetwork(opts: Options, wallet: any, chainId: number): Promise<void> {
+  private async _initializePrimusNetwork(opts: Options): Promise<string | undefined> {
+    this.networkInitialized = false;
+    let rpcUrl = this.config.blockchain.rpcUrl;
+    if (!rpcUrl) {
+      // TODO: using mapping
+      const network = this.config.blockchain.network;
+      if (network === "base") { rpcUrl = "https://mainnet.base.org"; }
+      else if (network === "base-sepolia") { rpcUrl = "https://sepolia.base.org"; }
+      else if (network === "bsc-mainnet") { rpcUrl = "https://bsc-dataseed.bnbchain.org"; }
+      else if (network === "bsc-testnet") { rpcUrl = "https://bsc-testnet-dataseed.bnbchain.org"; }
+    }
+    if (!rpcUrl) {
+      throw new ClientError("71010", "RPC url is empty.");
+    }
+
+    const provider = new ethers.providers.JsonRpcProvider(rpcUrl);
+    const privateKey = this.config.blockchain.signer?.privateKey;
+    const wallet = privateKey ? new ethers.Wallet(privateKey, provider) : undefined;
+    const { chainId } = await provider.getNetwork();
+
     try {
       console.log("🚀 Initializing PrimusNetwork...");
       const result = await this.primusNetwork.init(
-        wallet,
+        wallet ?? provider,
         chainId,
         opts.noProxy === true ? "native" : undefined,
         opts.projectName,
         { algorithmVersion: opts.algorithmVersion }
       );
+      this.networkInitialized = true;
       console.log("✅ PrimusNetwork initialized:", result);
+      return wallet?.address;
     } catch (err: any) {
       throw new ClientError("71002", `Initializing PrimusNetwork failed`, makeErrData(err));
     }
@@ -337,32 +359,14 @@ export class ZkTLSClient {
 
     const opts = getDefaultOptions(options);
     try {
-      let rpcUrl = this.config.blockchain.rpcUrl;
-      if (!rpcUrl) {
-        // TODO: using mapping
-        const network = this.config.blockchain.network;
-        if (network === "base") { rpcUrl = "https://mainnet.base.org"; }
-        else if (network === "base-sepolia") { rpcUrl = "https://sepolia.base.org"; }
-        else if (network === "bsc-mainnet") { rpcUrl = "https://bsc-dataseed.bnbchain.org"; }
-        else if (network === "bsc-testnet") { rpcUrl = "https://bsc-testnet-dataseed.bnbchain.org"; }
-      }
-      if (!rpcUrl) {
-        throw new ClientError("71010", "RPC url is empty.");
-      }
-
-      const provider = new ethers.providers.JsonRpcProvider(rpcUrl);
-      const privateKey = this.config.blockchain.signer?.privateKey;
-      const wallet = privateKey ? new ethers.Wallet(privateKey, provider) : provider;
-      const { chainId } = await provider.getNetwork();
-
-      await this._initializePrimusNetwork(opts, wallet, chainId);
+      const address = await this._initializePrimusNetwork(opts);
 
       const attestParams = {
         ...(submitZkTLSTaskResult?.attestParams ?? {}),
         address: submitZkTLSTaskResult?.attestParams?.address ?? "",
       };
-      if (attestParams.address === "" && privateKey) {
-        attestParams.address = (wallet as ethers.Wallet).address;
+      if (attestParams.address === "" && address) {
+        attestParams.address = address;
       }
 
       const submitResult =
@@ -437,6 +441,9 @@ export class ZkTLSClient {
     if (this.planType != "SELF") return true;
 
     try {
+      if (!this.networkInitialized) {
+        await this._initializePrimusNetwork(getDefaultOptions({}));
+      }
       await this.primusNetwork.withdrawBalance(TokenSymbol.ETH, limit);
       return true;
     } catch (err: any) {
