@@ -399,38 +399,62 @@ export class ZkTLSClient {
   }
 
   async doZkTLS(params: RequestParamsInput, options: Options = {}): Promise<Record<string, any>> {
-    let taskCount = 0;
-    for (const [_key, cb] of Object.entries(params)) {
-      if (!cb) continue; // skip undefined cb
-      const reqParams = await cb();
-      if (!reqParams) continue; // skip undefined requestParams
-
-      taskCount += 1;
-    }
-    if (taskCount === 0) {
-      throw new ClientError("71012", "No available tasks.");
-    }
-
-    await this._getSubscriptionTypeWithRetry();
-    const submitZkTLSTaskResults = await this._batchSubmitZkTLSTaskWithRetry(taskCount, 4, 5000);
-
-    const attestations: Record<string, any> = {}; // key => attestation
-
-    let i = 0;
+    // Resolve every datasource once, before anything is submitted. Counting
+    // used to call each callback and discard the result, then call it again
+    // in the attestation loop -- after the batch had already been paid for,
+    // so a callback that threw on the second call orphaned every task.
+    const entries: { key: string, cb: RequestParamsCallback, reqParams: RequestParams }[] = [];
     for (const [key, cb] of Object.entries(params)) {
       if (!cb) continue; // skip undefined cb
       const reqParams = await cb();
       if (!reqParams) continue; // skip undefined requestParams
 
-      const submitZkTLSTaskResult = submitZkTLSTaskResults?.[i];
-      i++;
+      entries.push({ key, cb: cb as RequestParamsCallback, reqParams });
+    }
+    if (entries.length === 0) {
+      throw new ClientError("71012", "No available tasks.");
+    }
 
+    await this._getSubscriptionTypeWithRetry();
+    const submitZkTLSTaskResults = await this._batchSubmitZkTLSTaskWithRetry(entries.length, 4, 5000);
+
+    const attestations: Record<string, any> = {}; // key => attestation
+    const failures: { key: string, code?: string, message: string, data?: any }[] = [];
+
+    for (let i = 0; i < entries.length; i++) {
+      const { key, cb, reqParams } = entries[i];
       console.log(`Run ${key}`)
-      attestations[key] = await this._doZkTLS(reqParams, options, cb as RequestParamsCallback, submitZkTLSTaskResult);
+      try {
+        attestations[key] = await this._doZkTLS(reqParams, options, cb, submitZkTLSTaskResults?.[i]);
+      } catch (err: any) {
+        // Do not abort the loop: on a subscription plan the remaining tasks
+        // were already batch-submitted and paid for, and aborting would
+        // orphan them and discard the attestations completed so far. One
+        // broken datasource must not block the healthy ones.
+        if (entries.length === 1) throw err;
+        console.warn(`⚠️ ${key} failed, continuing with remaining datasources:`, err?.message);
+        failures.push({
+          key,
+          code: err?.code,
+          message: err?.message ?? String(err),
+          data: err?.data,
+        });
+      }
     }
 
     attestations["__meta__"] = {
       projectId: this.config.identity.projectId,
+    }
+
+    if (failures.length > 0) {
+      // Still fail the run: a partial reserve set must not be treated as
+      // complete. The completed attestations ride along on the error so
+      // callers can recover them instead of losing paid work.
+      throw new ClientError(
+        "71015",
+        `zkTLS attestation failed for ${failures.length} of ${entries.length} datasources: ${failures.map(f => f.key).join(", ")}`,
+        { failures, attestations },
+      );
     }
 
     return attestations;
